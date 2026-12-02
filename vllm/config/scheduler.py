@@ -37,7 +37,7 @@ class SchedulerConfig:
     disable chunked prefill and prefix caching for encoder-decoder models.
     """
 
-    DEFAULT_MAX_NUM_BATCHED_TOKENS: ClassVar[int] = 2048
+    DEFAULT_MAX_NUM_BATCHED_TOKENS: ClassVar[int] = 65536
     DEFAULT_MAX_NUM_BATCHED_TOKENS_FOR_BATCHED_DP: ClassVar[int] = 256
     DEFAULT_MAX_NUM_SEQS: ClassVar[int] = 128
 

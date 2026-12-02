@@ -97,6 +97,15 @@ This policy has two benefits:
 
 ### Performance Tuning with Chunked Prefill
 
+The default `max_num_batched_tokens` is 65536 for offline inference and the
+OpenAI API server. CPU, TPU, and batched data-parallel MoE configurations retain
+their specialized defaults. Explicit values override the default; existing
+model-length constraints and throughput-mode scaling still apply.
+
+This larger budget was selected from GLM-5.3-Flash single-node Ascend measurements.
+It can increase memory requirements or inter-token latency on other workloads;
+use a smaller explicit budget when memory or latency is the limiting factor.
+
 You can tune the performance by adjusting `max_num_batched_tokens`:
 
 - Smaller values (e.g., 2048) achieve better ITL because there are fewer prefills slowing down decodes.
