@@ -1225,16 +1225,16 @@ class TestDpDeviceIdSharding:
 @pytest.mark.parametrize(
     ("name", "mem_gib", "capability", "expected_api_tokens", "expected_api_seqs"),
     [
-        ("nvidia gb10", 121, (12, 1), 2048, 256),
-        ("nvidia h100", 80, (9, 0), 8192, 1024),
-        ("nvidia rtx pro 6000 blackwell", 96, (12, 0), 8192, 1024),
+        ("nvidia gb10", 121, (12, 1), 65536, 256),
+        ("nvidia h100", 80, (9, 0), 65536, 1024),
+        ("nvidia rtx pro 6000 blackwell", 96, (12, 0), 65536, 1024),
     ],
 )
 def test_get_batch_defaults_gb10_stays_on_small_tier(
     monkeypatch, name, mem_gib, capability, expected_api_tokens, expected_api_seqs
 ):
     """GB10 reports >= 70 GiB (unified memory) but not the compute of a
-    large discrete GPU, so it keeps the small-tier defaults."""
+    large discrete GPU, so it keeps the small-tier sequence limit."""
     from types import SimpleNamespace
 
     from vllm.usage.usage_lib import UsageContext

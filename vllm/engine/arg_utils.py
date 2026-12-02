@@ -3004,7 +3004,12 @@ class EngineArgs:
     ) -> tuple[dict[UsageContext | None, int], dict[UsageContext | None, int]]:
         from vllm.usage.usage_lib import UsageContext
 
-        default_max_num_batched_tokens: dict[UsageContext | None, int]
+        default_max_num_batched_tokens: dict[UsageContext | None, int] = {
+            UsageContext.LLM_CLASS: SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS,
+            UsageContext.OPENAI_API_SERVER: (
+                SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS
+            ),
+        }
         default_max_num_seqs: dict[UsageContext | None, int]
 
         # When no user override, set the default values based on the usage
@@ -3023,20 +3028,13 @@ class EngineArgs:
             # a large discrete GPU, keep it on the small tier.
             is_gb10 = current_platform.is_device_capability((12, 1))
         except Exception:
-            # This is only used to set default_max_num_batched_tokens
+            # This is only used to set default_max_num_seqs
             device_memory = 0
             device_name = ""
             is_gb10 = False
 
-        # NOTE(Kuntai): Setting large `max_num_batched_tokens` for A100 reduces
-        # throughput, see PR #17885 for more details.
-        # So here we do an extra device name check to prevent such regression.
         if device_memory >= 160 * GiB_bytes:
             # for GPUs like B200/B300 with >= 160GB memory, use the largest defaults
-            default_max_num_batched_tokens = {
-                UsageContext.LLM_CLASS: 16384,
-                UsageContext.OPENAI_API_SERVER: 16384,
-            }
             default_max_num_seqs = {
                 UsageContext.LLM_CLASS: 1024,
                 UsageContext.OPENAI_API_SERVER: 1024,
@@ -3046,21 +3044,13 @@ class EngineArgs:
             and "a100" not in device_name
             and not is_gb10
         ):
-            # For GPUs like H100 and H200, use larger offline defaults.
-            default_max_num_batched_tokens = {
-                UsageContext.LLM_CLASS: 16384,
-                UsageContext.OPENAI_API_SERVER: 8192,
-            }
+            # For GPUs like H100 and H200, allow more concurrent sequences.
             default_max_num_seqs = {
                 UsageContext.LLM_CLASS: 1024,
                 UsageContext.OPENAI_API_SERVER: 1024,
             }
         else:
             # TODO(woosuk): Tune the default values for other hardware.
-            default_max_num_batched_tokens = {
-                UsageContext.LLM_CLASS: 8192,
-                UsageContext.OPENAI_API_SERVER: 2048,
-            }
             default_max_num_seqs = {
                 UsageContext.LLM_CLASS: 256,
                 UsageContext.OPENAI_API_SERVER: 256,
