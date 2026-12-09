@@ -494,6 +494,61 @@ def test_max_num_active_seqs_caps_admission():
     assert scheduler.max_num_running_reqs == 16
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_raas_shrinks_admission_without_preempting_running(enabled):
+    """A lower admission limit must leave existing requests making progress."""
+    scheduler = create_scheduler(
+        max_num_seqs=8,
+        num_blocks=100,
+        additional_config={
+            "raas": {
+                "enabled": enabled,
+                "check_seconds": 1e-9,
+                "low": 0.005,
+                "high": 0.01,
+            }
+        },
+    )
+    requests = create_requests(num_requests=9, max_tokens=4)
+    for request in requests:
+        scheduler.add_request(request)
+    first = scheduler.schedule()
+    req_ids = list(first.num_scheduled_tokens)
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(
+            req_ids=req_ids,
+            sampled_token_ids=[[1000] for _ in req_ids],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    second = scheduler.schedule()
+    assert scheduler.max_num_running_reqs == 8
+    assert scheduler.max_num_active_reqs == (6 if enabled else 8)
+    assert len(scheduler.running) == 8
+    assert len(scheduler.waiting) == 1
+    assert set(second.num_scheduled_tokens) == set(req_ids)
+    assert all(request.num_preemptions == 0 for request in requests)
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_raas_keeps_explicit_active_capacity_as_its_ceiling(async_scheduling):
+    scheduler = create_scheduler(
+        max_num_seqs=16,
+        max_num_active_seqs=3,
+        async_scheduling=async_scheduling,
+        additional_config={"raas": {"enabled": True}},
+    )
+    for request in create_requests(num_requests=10):
+        scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert len(output.scheduled_new_reqs) == 3
+    assert scheduler.raas.maximum == 3
+    assert scheduler.max_num_running_reqs == 16
+
+
 def _bind_hisparse_connector(scheduler):
     connector = object.__new__(HiSparseConnector)
     connector.connector_scheduler = HiSparseConnectorScheduler(async_speculative=False)
