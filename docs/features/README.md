@@ -1,5 +1,9 @@
 # Features
 
+## Experimental scheduling
+
+- [Resource-aware admission (RAAS V1)](raas.md)
+
 ## KV Cache Offloading
 
 - [UMBPStoreConnector](umbp_store_connector_usage.md)

@@ -49,6 +49,12 @@ from vllm.v1.core.sched.output import (
     ScheduledEncoderInputStats,
     SchedulerOutput,
 )
+from vllm.v1.core.sched.raas import (
+    RaasConfig,
+    ResourceAwareAdmission,
+    kv_cache_pressure,
+    predicted_admission_fits,
+)
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
@@ -134,6 +140,22 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.max_num_active_seqs is not None
             else self.max_num_running_reqs
         )
+        additional_config = vllm_config.additional_config
+        raas_config = (
+            RaasConfig(**additional_config.get("raas", {}))
+            if isinstance(additional_config, dict)
+            else RaasConfig()
+        )
+        self.raas: ResourceAwareAdmission | None = None
+        self._raas_preemptions = 0
+        if raas_config.enabled:
+            if vllm_config.kv_transfer_config is not None:
+                raise ValueError("RAAS V1 does not support KV transfer connectors")
+            if vllm_config.model_config.runner_type != "generate":
+                raise ValueError("RAAS V1 requires the generate runner")
+            if vllm_config.diffusion_config is not None:
+                raise ValueError("RAAS V1 does not support diffusion models")
+            self.raas = ResourceAwareAdmission(self.max_num_active_reqs, raas_config)
         self.max_num_scheduled_tokens = (
             self.scheduler_config.max_num_scheduled_tokens
             if self.scheduler_config.max_num_scheduled_tokens is not None
@@ -713,8 +735,38 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    def _update_raas_admission(self) -> None:
+        controller = self.raas
+        assert controller is not None
+        now = time.monotonic()
+        if not controller.should_check(now, self._raas_preemptions):
+            return
+        pressure = kv_cache_pressure(self.kv_cache_manager)
+        running = len(self.running) + self.num_waiting_for_streaming_input
+        _, waiting = self.get_request_counts()
+        waiting -= self.num_waiting_for_streaming_input
+        old_limit = controller.limit
+        reason = controller.update(
+            now, pressure, running, waiting, self._raas_preemptions
+        )
+        self.max_num_active_reqs = controller.limit
+        if reason is not None:
+            logger.info(
+                "RAAS admission %d -> %d: %s (running=%d waiting=%d "
+                "kv_pressure=%.4f preemptions=%d)",
+                old_limit,
+                controller.limit,
+                reason,
+                running,
+                waiting,
+                pressure,
+                self._raas_preemptions,
+            )
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        if self.raas is not None:
+            self._update_raas_admission()
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -1494,24 +1546,62 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_tokens_past_hit,
-                    num_new_computed_tokens=num_new_local_computed_tokens,
-                    new_computed_blocks=new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    skip_zeroing_group_ids=(
-                        self.connector.get_loaded_kv_cache_group_ids(request)
-                        if load_kv_async and self.connector is not None
-                        else ()
-                    ),
-                    num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
-                    reserved_blocks=reserved_blocks,
-                    has_scheduled_reqs=bool(self.running),
-                )
+                prediction_rejects = False
+                if (
+                    self.raas is not None
+                    and self.raas.config.predictive
+                    and self.scheduler_reserve_full_isl
+                    and self.running
+                ):
+                    self.raas.prediction_checks += 1
+                    try:
+                        if (
+                            self.is_encoder_decoder
+                            or self.connector is not None
+                            or num_external_computed_tokens
+                            or reserved_blocks
+                        ):
+                            raise ValueError("encoder or connector reservations")
+                        prediction_rejects = not predicted_admission_fits(
+                            self.kv_cache_manager,
+                            self.running,
+                            request,
+                            new_computed_blocks,
+                            num_new_local_computed_tokens,
+                            self.max_model_len,
+                            self.num_lookahead_tokens,
+                        )
+                    except (ValueError, TypeError, AttributeError) as error:
+                        self.raas.prediction_fallbacks += 1
+                        logger.warning_once(
+                            "RAAS prediction unavailable; using V1 admission "
+                            "and native allocation checks: %s",
+                            str(error),
+                        )
+                    if prediction_rejects:
+                        self.raas.prediction_rejections += 1
+                # An empty Running queue always reaches native allocation so
+                # the prediction's safety margin cannot prevent progress.
+                new_blocks = None
+                if not prediction_rejects:
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_tokens_past_hit,
+                        num_new_computed_tokens=num_new_local_computed_tokens,
+                        new_computed_blocks=new_computed_blocks,
+                        num_lookahead_tokens=effective_lookahead_tokens,
+                        num_external_computed_tokens=num_external_computed_tokens,
+                        delay_cache_blocks=load_kv_async,
+                        skip_zeroing_group_ids=(
+                            self.connector.get_loaded_kv_cache_group_ids(request)
+                            if load_kv_async and self.connector is not None
+                            else ()
+                        ),
+                        num_encoder_tokens=num_encoder_tokens,
+                        full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                        reserved_blocks=reserved_blocks,
+                        has_scheduled_reqs=bool(self.running),
+                    )
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
@@ -1895,6 +1985,9 @@ class Scheduler(SchedulerInterface):
         # Put the request back to the waiting queue.
         self.waiting.prepend_request(request)
         self.reset_preempted_req_ids.add(request.request_id)
+        if self.raas is not None:
+            self._raas_preemptions += 1
+            self._update_raas_admission()
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         # Advance the number of computed tokens for the request AFTER
