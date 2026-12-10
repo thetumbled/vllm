@@ -10,6 +10,10 @@ pytestmark = pytest.mark.cpu_test
 
 
 class TestResourceAwareAdmission(unittest.TestCase):
+    def test_predictive_mode_requires_boolean(self):
+        with self.assertRaises(ValueError):
+            RaasConfig(predictive="true")
+
     def test_pressure_drains_without_repeated_decreases(self):
         controller = ResourceAwareAdmission(64, RaasConfig(enabled=True))
         self.assertEqual(controller.update(0, 0.96, 47, 17, 0), "high_kv_pressure")
@@ -91,6 +95,90 @@ class TestResourceAwareAdmission(unittest.TestCase):
         controller.update(0, 0.5, 47, 17, 1)
         with self.assertRaises(ValueError):
             controller.update(1, 0.5, 47, 17, 0)
+
+
+class TestPredictiveAdmission(unittest.TestCase):
+    def test_native_pool_demand_and_shared_pool_margin(self):
+        import torch
+
+        from vllm.sampling_params import SamplingParams
+        from vllm.v1.core.kv_cache_manager import KVCacheManager
+        from vllm.v1.core.sched.raas import predicted_admission_fits
+        from vllm.v1.kv_cache_interface import (
+            FullAttentionSpec,
+            KVCacheConfig,
+            KVCacheGroupSpec,
+        )
+        from vllm.v1.request import Request
+
+        for groups, blocks, expected in [
+            (1, 6, False),
+            (1, 7, True),
+            (2, 10, False),
+            (2, 11, True),
+        ]:
+            with self.subTest(groups=groups, blocks=blocks):
+                manager = KVCacheManager(
+                    KVCacheConfig(
+                        num_blocks=blocks,
+                        kv_cache_tensors=[],
+                        kv_cache_groups=[
+                            KVCacheGroupSpec(
+                                [f"layer_{i}"],
+                                FullAttentionSpec(
+                                    block_size=16,
+                                    num_kv_heads=1,
+                                    head_size=1,
+                                    dtype=torch.float32,
+                                ),
+                            )
+                            for i in range(groups)
+                        ],
+                    ),
+                    max_model_len=128,
+                    scheduler_block_size=16,
+                    hash_block_size=16,
+                    enable_caching=False,
+                )
+                running, candidate = [
+                    Request(
+                        request_id=name,
+                        prompt_token_ids=[0] * 16,
+                        sampling_params=SamplingParams(max_tokens=32),
+                        pooling_params=None,
+                    )
+                    for name in ("running", "candidate")
+                ]
+                self.assertIsNotNone(manager.allocate_slots(running, 16))
+                before = manager.block_pool.get_num_free_blocks()
+                self.assertEqual(
+                    predicted_admission_fits(
+                        manager,
+                        [running],
+                        candidate,
+                        manager.empty_kv_cache_blocks,
+                        0,
+                        128,
+                        0,
+                    ),
+                    expected,
+                )
+                # Lookahead adds native block demand; it is not ignored.
+                self.assertFalse(
+                    predicted_admission_fits(
+                        manager,
+                        [running],
+                        candidate,
+                        manager.empty_kv_cache_blocks,
+                        0,
+                        128,
+                        1,
+                    )
+                )
+                self.assertEqual(manager.block_pool.get_num_free_blocks(), before)
+                # The candidate's prompt fits native allocation even when the
+                # predictive gate rejects its future commitment.
+                self.assertIsNotNone(manager.allocate_slots(candidate, 16))
 
 
 if __name__ == "__main__":

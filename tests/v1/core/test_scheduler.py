@@ -494,6 +494,36 @@ def test_max_num_active_seqs_caps_admission():
     assert scheduler.max_num_running_reqs == 16
 
 
+@pytest.mark.parametrize("predictive", [False, True])
+def test_raas_prediction_reserves_growth_and_preserves_progress(predictive):
+    scheduler = create_scheduler(
+        max_num_seqs=2,
+        num_blocks=6,
+        block_size=16,
+        additional_config={"raas": {"enabled": True, "predictive": predictive}},
+    )
+    requests = create_requests(num_requests=2, num_tokens=16, max_tokens=32)
+    for request in requests:
+        scheduler.add_request(request)
+    output = scheduler.schedule()
+    controller = scheduler.raas
+    assert controller is not None
+    # Five usable blocks: running growth (1), candidate (2), margin (2)
+    # exceeds the four free blocks, although native prompt allocation fits.
+    assert len(scheduler.running) == (1 if predictive else 2)
+    assert controller.prediction_rejections == int(predictive)
+    assert controller.prediction_fallbacks == 0
+    assert not output.preempted_req_ids
+    if predictive:
+        assert output.num_scheduled_tokens == {requests[0].request_id: 16}
+        scheduler.finish_requests(
+            [requests[0].request_id], RequestStatus.FINISHED_ABORTED
+        )
+        next_output = scheduler.schedule()
+        assert next_output.num_scheduled_tokens == {requests[1].request_id: 16}
+        assert controller.prediction_rejections == 1
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_raas_shrinks_admission_without_preempting_running(enabled):
     """A lower admission limit must leave existing requests making progress."""

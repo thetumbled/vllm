@@ -1,6 +1,6 @@
-# Experimental resource-aware admission (RAAS V1)
+# Experimental resource-aware admission (RAAS V1.1)
 
-RAAS V1 adjusts the number of requests admitted into RUNNING when KV cache
+RAAS V1.1 adjusts the number of requests admitted into RUNNING when KV cache
 pressure changes. It is disabled by default. Enable it through additional config:
 
 ```bash
@@ -46,8 +46,30 @@ Pressure is the largest `BlockPool.get_usage()` across distinct allocator pools.
 The free queue includes reclaimable prefix blocks and excludes the null block.
 Thus cached but reclaimable prefixes are not treated as occupied capacity.
 Mixed cache groups retain their original allocation and reservation checks.
-There is no input-length-to-physical-KV approximation or prediction of future
-request growth in V1.
+
+### Predictive admission (V1.1)
+
+When RAAS is enabled, `predictive` defaults to true. Before admitting a Waiting
+request, the scheduler estimates incremental KV demand for that candidate and
+all Running requests using the native cache-group block estimators. The horizon
+is the full prompt/current sequence plus 16 tokens, capped by the request's
+output limit and model length, with native speculative lookahead added. Existing
+allocations are deducted by the native estimators; no future releases are assumed.
+Demands are summed per physical pool, with a single margin of max(2 blocks, 1%
+of usable pool capacity). The candidate waits if any pool cannot cover the sum.
+
+This gate applies only with full-input reservation enabled and nonempty Running.
+It uses the existing admission-failure cleanup and queue ordering. Empty Running
+always reaches native allocation to preserve progress. Encoder/decoder paths,
+retained-hit groups, and unsupported native estimates fall back to V1 plus native
+allocation checks, with a warning. Connector configurations remain rejected.
+The estimate is not an exact future peak or an OOM guarantee. It may delay a
+request unnecessarily, and CPU work grows with Running count and cache groups.
+`prediction_checks`, `prediction_rejections`, and `prediction_fallbacks` are
+in-process controller counters; no per-step device synchronization is added.
+
+Use `{"raas": {"enabled": true, "predictive": false}}` for V1-only admission.
+No dynamic token budget or experimental runtime file polling is included.
 
 The control loop uses in-process counters. Only actual limit changes produce
 an INFO log with the old/new limits, reason, Running/Waiting counts, pressure,
@@ -58,7 +80,8 @@ per-request trace, or device synchronization in the implementation.
 
 This `gmlab` implementation ports the policy to vLLM 0.34's existing admission
 field. The initial GLM-5.3-Flash measurements below used an isolated vLLM 0.30
-installation and a three-line Waiting admission patch, not this 0.34 port.
+installation and isolated scheduler hooks, not this 0.34 port. V1.1 also originated in
+that 0.30 experimental environment; its source is now integrated here.
 They motivate the experiment; they are **not performance validation of this PR's
 0.34 implementation**. Hardware integration and repeated performance validation
 of the port are still required before enabling it outside experiments.
@@ -93,12 +116,14 @@ The gain over fixed admission 32 was only 3.64%, without repetitions. In the
 cannot be attributed to adaptive admission. Trial order, execution state, MTP
 acceptance, and noise still need matched repetitions. The pressure-case MTP
 acceptance changed from 70.265% to 68.908%; the cached case changed from 69.223%
-to 70.040%. Dynamic mixed-load replay has not been performed, and no general
-throughput improvement across workloads is claimed.
+to 70.040%. These initial V1 trials do not validate the later V1.1 gate. Subsequent 0.30
+experiments are archived separately; no general throughput improvement across
+workloads is claimed for this port.
 
 ## Checks and next validation
 
-CPU controller tests exercise pressure feedback, draining, cooldown, growth,
+CPU tests exercise native single/shared-pool prediction, lookahead accounting,
+and non-mutating allocation estimates, as well as pressure feedback, draining, cooldown, growth,
 preemption deduplication, boundaries, and the initial measured decision sequence.
 Scheduler tests cover admission versus execution capacity and the disabled
 path using real Scheduler instances. The public LLM smoke test covers successful
@@ -111,8 +136,8 @@ the existing V1 Core CPU/GPU Buildkite steps.
 .venv/bin/python -m pytest tests/v1/core/test_scheduler_e2e.py -k raas -v
 ```
 
-The first command requires only the import-time vLLM dependencies. The latter
-commands require a complete vLLM test installation; the LLM test also needs a
+The first command includes real native allocator tests and requires their
+import-time dependencies. The latter commands require a complete vLLM test installation; the LLM test also needs a
 supported accelerator and the project's tiny Llama checkpoint. Run the paired
 fixed/RAAS long-context comparison on the target environment before interpreting
 0.30 prototype results as a benefit on 0.34.

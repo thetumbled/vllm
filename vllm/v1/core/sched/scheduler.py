@@ -53,6 +53,7 @@ from vllm.v1.core.sched.raas import (
     RaasConfig,
     ResourceAwareAdmission,
     kv_cache_pressure,
+    predicted_admission_fits,
 )
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
@@ -1545,24 +1546,62 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_tokens_past_hit,
-                    num_new_computed_tokens=num_new_local_computed_tokens,
-                    new_computed_blocks=new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    skip_zeroing_group_ids=(
-                        self.connector.get_loaded_kv_cache_group_ids(request)
-                        if load_kv_async and self.connector is not None
-                        else ()
-                    ),
-                    num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
-                    reserved_blocks=reserved_blocks,
-                    has_scheduled_reqs=bool(self.running),
-                )
+                prediction_rejects = False
+                if (
+                    self.raas is not None
+                    and self.raas.config.predictive
+                    and self.scheduler_reserve_full_isl
+                    and self.running
+                ):
+                    self.raas.prediction_checks += 1
+                    try:
+                        if (
+                            self.is_encoder_decoder
+                            or self.connector is not None
+                            or num_external_computed_tokens
+                            or reserved_blocks
+                        ):
+                            raise ValueError("encoder or connector reservations")
+                        prediction_rejects = not predicted_admission_fits(
+                            self.kv_cache_manager,
+                            self.running,
+                            request,
+                            new_computed_blocks,
+                            num_new_local_computed_tokens,
+                            self.max_model_len,
+                            self.num_lookahead_tokens,
+                        )
+                    except (ValueError, TypeError, AttributeError) as error:
+                        self.raas.prediction_fallbacks += 1
+                        logger.warning_once(
+                            "RAAS prediction unavailable; using V1 admission "
+                            "and native allocation checks: %s",
+                            str(error),
+                        )
+                    if prediction_rejects:
+                        self.raas.prediction_rejections += 1
+                # An empty Running queue always reaches native allocation so
+                # the prediction's safety margin cannot prevent progress.
+                new_blocks = None
+                if not prediction_rejects:
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_tokens_past_hit,
+                        num_new_computed_tokens=num_new_local_computed_tokens,
+                        new_computed_blocks=new_computed_blocks,
+                        num_lookahead_tokens=effective_lookahead_tokens,
+                        num_external_computed_tokens=num_external_computed_tokens,
+                        delay_cache_blocks=load_kv_async,
+                        skip_zeroing_group_ids=(
+                            self.connector.get_loaded_kv_cache_group_ids(request)
+                            if load_kv_async and self.connector is not None
+                            else ()
+                        ),
+                        num_encoder_tokens=num_encoder_tokens,
+                        full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                        reserved_blocks=reserved_blocks,
+                        has_scheduled_reqs=bool(self.running),
+                    )
 
                 if new_blocks is None:
                     # The request cannot be scheduled.

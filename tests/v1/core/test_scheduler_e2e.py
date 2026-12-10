@@ -37,8 +37,10 @@ def test_prefix_cache_stats_is_recorded(llm):
     assert outputs[0].num_cached_tokens == 16
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_raas_completes_requests_through_llm(vllm_runner, enabled):
+@pytest.mark.parametrize(
+    "enabled,predictive", [(False, True), (True, False), (True, True)]
+)
+def test_raas_completes_requests_through_llm(vllm_runner, enabled, predictive):
     from vllm import SamplingParams
 
     with vllm_runner(
@@ -46,7 +48,7 @@ def test_raas_completes_requests_through_llm(vllm_runner, enabled):
         enforce_eager=True,
         max_model_len=256,
         max_num_seqs=4,
-        additional_config={"raas": {"enabled": enabled}},
+        additional_config={"raas": {"enabled": enabled, "predictive": predictive}},
     ) as runner:
         outputs = runner.llm.generate(
             [PROMPT] * 12,
